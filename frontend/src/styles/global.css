@@ -267,3 +267,34 @@ h2 {
 .cm-item.error .cm-label { color: #ef4444; }
 .cm-empty { padding: 12px; text-align: center; color: var(--muted); font-size: 13px; }
 .cross-info { color: #22c55e; }
+/* 分发→归档同步核对面板 */
+.sync-panel { margin: 12px 0; background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.sync-title { margin: 0 0 6px; font-size: 16px; }
+.sync-hint { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+.sync-panel .table-scroll { margin-bottom: 12px; }
+.preview-update { background: #f0f7ff; }
+.preview-late { background: #fdf3e7; }
+.tag { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 12px; white-space: nowrap; }
+.tag-update { background: #dbeafe; color: #1d4ed8; }
+.tag-late { background: #feebc8; color: #9a5b13; }
+.tag-keep { background: #e6ede7; color: var(--muted); }
+.muted-text { color: var(--muted); }
+.sync-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sync-count { color: var(--muted); font-size: 12px; }
+.sync-result { margin: 10px 0 0; color: #163e32; background: #e6ede7; border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+.route-box { display: grid; gap: 8px; margin-bottom: 12px; }
+.route-line { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
+.route-line input { margin-top: 3px; }
+@media (max-width: 720px) {
+  /* 窄屏核对时把操作区吸底，档案行与继续办理按钮始终留在视口内 */
+  .sync-actions {
+    position: sticky;
+    bottom: 0;
+    background: #fff;
+    padding: 10px 0;
+    border-top: 1px solid var(--border);
+    z-index: 5;
+  }
+  .sync-actions .btn { flex: 1 1 auto; }
+  .sync-panel { padding: 12px; }
+}

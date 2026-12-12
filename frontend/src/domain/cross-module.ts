@@ -2,7 +2,7 @@
 // 公报编辑场景关键跨模块数据流 + editorial 安全要素
 
 import type { EntryRow, ActionResult } from '@/data/types'
-import { allRows, listRows, saveRows } from '@/data/local-store'
+import { allRows, listRows, refreshStore, saveRows } from '@/data/local-store'
 
 // ====== Type definitions ======
 
@@ -263,23 +263,295 @@ export function getNoticeImpact(noticeId: number): { notice: EntryRow | null; af
 }
 
 // ====== Flow 12: distribution + archive（分发记录关联归档保存份数） ======
+//
+// 同步规则以「提交同步那一刻档案是否已确认」为条件：
+//   - 待确认档案（拟稿/待审读等）：按已经办结（已核准）的分发重新核算保存份数并写入；
+//   - 已确认档案（登记归档后为「已核准」）：沿用归档员实际核定的份数，同步不得改动，
+//     若之后又出现新的已核准分发，只登记为「迟到差异」，由人工走更正或分发核对，
+//     系统绝不自动改核定份数。撤回的档案同样冻结，不再参与自动核算。
 
-export function syncArchiveCopiesFromDistribution(): { updated: number } {
-  const dists = listRows('distribution').filter(d => d.status === '已核准')
+/** 已确认 = 归档员已登记归档（已核准）。 */
+export function isArchiveConfirmed(arc: EntryRow): boolean {
+  return String(arc.status ?? '') === '已核准'
+}
+
+/** 冻结档 = 已确认或已撤回：份数只允许人工更正，同步不再覆盖。 */
+export function isArchiveFrozen(arc: EntryRow): boolean {
+  const status = String(arc.status ?? '')
+  return status === '已核准' || status === '已撤回'
+}
+
+/** 找出与某条档案对应的、已经办结（已核准且非异常）的分发。 */
+export function distributionsForArchive(arc: EntryRow, dists: EntryRow[]): EntryRow[] {
+  const arcTag = String(arc['档案标识'] ?? '')
+  return dists.filter((d) => {
+    if (d.status !== '已核准' || d.abnormal) return false
+    const code = String(d['公报编号'] ?? '')
+    return arcTag.includes(code) || code.includes(arcTag)
+  })
+}
+
+export interface ArchiveSyncItem {
+  archiveId: number
+  archiveTag: string
+  status: string
+  frozen: boolean
+  confirmed: boolean
+  currentCopies: string
+  distributionCopies: string
+  willUpdate: boolean
+  lateDifference: boolean
+  editor: string
+}
+
+export interface ArchiveSyncPreview {
+  items: ArchiveSyncItem[]
+  pendingUpdates: ArchiveSyncItem[]
+  lateDifferences: ArchiveSyncItem[]
+  frozenCount: number
+}
+
+export interface ArchiveSyncResult {
+  updated: number
+  skippedConfirmed: number
+  lateDifference: number
+  updatedRows: EntryRow[]
+  preview: ArchiveSyncPreview
+}
+
+/** 只核算不落盘：供归档员在窄屏先核对「本次待更新的档案」，暂不确认更新。 */
+export function previewArchiveSync(): ArchiveSyncPreview {
+  refreshStore()
+  const dists = listRows('distribution')
+  const archives = listRows('archive')
+  const items: ArchiveSyncItem[] = archives.map((arc) => {
+    const match = distributionsForArchive(arc, dists)
+    const currentCopies = String(arc['保存份数'] ?? '')
+    const distributionCopies = String(match.length)
+    const frozen = isArchiveFrozen(arc)
+    const confirmed = isArchiveConfirmed(arc)
+    const differs = currentCopies !== distributionCopies
+    return {
+      archiveId: Number(arc.id),
+      archiveTag: String(arc['档案标识'] ?? ''),
+      status: String(arc.status ?? ''),
+      frozen,
+      confirmed,
+      currentCopies,
+      distributionCopies,
+      willUpdate: !frozen && differs && match.length > 0,
+      lateDifference: frozen && differs,
+      editor: String(arc['经手编辑'] ?? ''),
+    }
+  })
+  return {
+    items,
+    pendingUpdates: items.filter((item) => item.willUpdate),
+    lateDifferences: items.filter((item) => item.lateDifference),
+    frozenCount: items.filter((item) => item.frozen).length,
+  }
+}
+
+/**
+ * 按确认结果决定同步口径：
+ * 待确认档案写入按已办结分发核算出的份数；已确认/已撤回档案保留核定份数不动，
+ * 仅把新增分发形成的迟到差异返回，交给人工处理。
+ */
+export function syncArchiveCopiesFromDistribution(): ArchiveSyncResult {
+  const preview = previewArchiveSync()
+  const dists = listRows('distribution')
   const archives = listRows('archive')
   let updated = 0
-  const next = archives.map(arc => {
-    const arcTag = String(arc['档案标识'] ?? '')
-    const match = dists.filter(d => arcTag.includes(String(d['公报编号'] ?? '')) || String(d['公报编号'] ?? '').includes(arcTag))
-    if (match.length > 0 && arc['保存份数'] !== String(match.length)) {
+  let skippedConfirmed = 0
+  let lateDifference = 0
+  const updatedRows: EntryRow[] = []
+  const next = archives.map((arc) => {
+    const match = distributionsForArchive(arc, dists)
+    const target = String(match.length)
+    if (isArchiveFrozen(arc)) {
+      if (isArchiveConfirmed(arc)) skippedConfirmed++
+      if (String(arc['保存份数'] ?? '') !== target) lateDifference++
+      return arc
+    }
+    if (match.length > 0 && String(arc['保存份数'] ?? '') !== target) {
       updated++
-      return { ...arc, '保存份数': String(match.length) }
+      const saved: EntryRow = { ...arc, '保存份数': target }
+      updatedRows.push(saved)
+      return saved
     }
     return arc
   })
   if (updated > 0) saveRows('archive', next)
-  return { updated }
+  return { updated, skippedConfirmed, lateDifference, updatedRows, preview }
 }
+
+export interface HandoffResult extends ActionResult {
+  archiveId?: number
+  retractId?: number
+  noticeId?: number
+}
+
+function nextId(rows: EntryRow[]): number {
+  return Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
+}
+
+function findArchive(archiveId: number): EntryRow | undefined {
+  return listRows('archive').find((row) => Number(row.id) === archiveId)
+}
+
+function findLateDistribution(arc: EntryRow): EntryRow | undefined {
+  const dists = listRows('distribution').filter((d) => d.status === '已核准' && !d.abnormal)
+  const matched = distributionsForArchive(arc, dists)
+  const counted = Number(arc['保存份数'] ?? 0) || 0
+  return matched.slice(counted).find(Boolean)
+}
+
+// 路由一：同步员把迟到差异交回原归档员，只能由档案员「另开更正」。
+// 只登记一条待办的撤回更正并在原档记录实际接手人，核定份数与已归档状态一律不动。
+export function handArchiveCorrection(
+  archiveId: number,
+  editor: string,
+  reason = '',
+): HandoffResult {
+  const arc = findArchive(archiveId)
+  if (!arc) return { ok: false, message: `没有找到编号为 ${archiveId} 的归档档案` }
+  if (!isArchiveConfirmed(arc)) {
+    return { ok: false, message: '仅已确认档案的迟到差异需要另开更正，待确认档案请先同步份数' }
+  }
+  const editorName = editor.trim()
+  if (!editorName) return { ok: false, message: '请填写实际接手的档案员' }
+  if (String(arc['差异接手人'] ?? '') !== '') {
+    return { ok: false, message: '该档案的迟到差异已移交，不得重复登记或自动改份数' }
+  }
+  const dists = listRows('distribution')
+  const matched = distributionsForArchive(arc, dists)
+  const target = String(matched.length)
+  if (target === String(arc['保存份数'] ?? '')) {
+    return { ok: false, message: '该档案份数与已办结分发一致，没有迟到差异需要更正' }
+  }
+
+  const retracts = listRows('retract')
+  const id = nextId(retracts)
+  const tag = String(arc['档案标识'] ?? '')
+  const entry: EntryRow = {
+    id,
+    '撤回理由': reason.trim() || `归档核定份数与新增分发不一致，需档案员复核更正`,
+    '更正事项': tag,
+    '更正日期': new Date().toISOString().slice(0, 10),
+    '更正标识': `RET-ARCH-${archiveId}-${id}`,
+    '经手编辑': editorName,
+    '登记日期': new Date().toISOString().slice(0, 10),
+    '备注': `迟到分发差异：核定${String(arc['保存份数'] ?? '')}份，已办结分发${target}份；由档案员另开更正，系统不改核定份数`,
+    status: '拟稿',
+    pending: true,
+    abnormal: false,
+  }
+  saveRows('retract', [...retracts, entry])
+
+  const archives = listRows('archive')
+  saveRows('archive', archives.map((row) => Number(row.id) === archiveId
+    ? { ...row, '差异接手人': editorName, '差异来源': '档案员更正', '差异状态': '待更正' }
+    : row))
+  return {
+    ok: true,
+    message: `迟到差异已交档案员 ${editorName} 另开更正（更正单 ${id}），核定份数保持 ${String(arc['保存份数'] ?? '')} 份不变`,
+    archiveId,
+    retractId: id,
+  }
+}
+
+// 路由二：同步员当场交分发员从原分发单核对。
+// 分发核实完成前在编务通知留一项「结算待办」，原档记录实际接手的分发员；份数仍不自动改。
+export function handDistributionCheck(
+  archiveId: number,
+  editor: string,
+  note = '',
+): HandoffResult {
+  const arc = findArchive(archiveId)
+  if (!arc) return { ok: false, message: `没有找到编号为 ${archiveId} 的归档档案` }
+  if (!isArchiveConfirmed(arc)) {
+    return { ok: false, message: '仅已确认档案的迟到差异需要分发核对，待确认档案请先同步份数' }
+  }
+  const editorName = editor.trim()
+  if (!editorName) return { ok: false, message: '请填写实际接手的分发员' }
+  if (String(arc['差异接手人'] ?? '') !== '') {
+    return { ok: false, message: '该档案的迟到差异已移交，不得重复登记或自动改份数' }
+  }
+  const dists = listRows('distribution')
+  const matched = distributionsForArchive(arc, dists)
+  const target = String(matched.length)
+  if (target === String(arc['保存份数'] ?? '')) {
+    return { ok: false, message: '该档案份数与已办结分发一致，没有迟到差异需要核对' }
+  }
+  const late = findLateDistribution(arc)
+
+  const notices = listRows('notice')
+  const id = nextId(notices)
+  const tag = String(arc['档案标识'] ?? '')
+  const entry: EntryRow = {
+    id,
+    '通知标题': `分发结算待办·${tag}`,
+    '通知对象': editorName,
+    '完成时限': new Date().toISOString().slice(0, 10),
+    '通知标识': `NOT-ARCH-${archiveId}-${id}`,
+    '经手编辑': editorName,
+    '登记日期': new Date().toISOString().slice(0, 10),
+    '备注': note.trim()
+      || `请从原分发单核对迟到分发（${late ? String(late['分发标识'] ?? late.id) : '待查'}）：核定${String(arc['保存份数'] ?? '')}份、已办结分发${target}份；核实前保留本结算待办，系统不改核定份数`,
+    status: '拟稿',
+    pending: true,
+    abnormal: false,
+  }
+  saveRows('notice', [...notices, entry])
+
+  const archives = listRows('archive')
+  saveRows('archive', archives.map((row) => Number(row.id) === archiveId
+    ? { ...row, '差异接手人': editorName, '差异来源': '分发员核对', '差异状态': '待结算' }
+    : row))
+  return {
+    ok: true,
+    message: `迟到差异已交分发员 ${editorName} 核对（待办 ${id}），核实前保留结算待办，核定份数保持 ${String(arc['保存份数'] ?? '')} 份不变`,
+    archiveId,
+    noticeId: id,
+  }
+}
+
+/** 分发员完成原分发单核实后关闭结算待办；核实结论仍不能自动改核定份数。 */
+export function settleDistributionCheck(archiveId: number, editor: string, conclusion = ''): HandoffResult {
+  const arc = findArchive(archiveId)
+  if (!arc) return { ok: false, message: `没有找到编号为 ${archiveId} 的归档档案` }
+  if (String(arc['差异来源'] ?? '') !== '分发员核对') {
+    return { ok: false, message: '该档案没有待核实的分发结算待办' }
+  }
+  const editorName = editor.trim() || String(arc['差异接手人'] ?? '')
+  const tag = String(arc['档案标识'] ?? '')
+  const notices = listRows('notice')
+  let settled = 0
+  const nextNotices = notices.map((row) => {
+    const isTodo = String(row['通知标识'] ?? '').startsWith(`NOT-ARCH-${archiveId}-`) && row.pending
+    if (!isTodo) return row
+    settled++
+    return {
+      ...row,
+      status: '已核准',
+      pending: false,
+      '备注': `${String(row['备注'] ?? '')}｜${editorName} 核实完成：${conclusion.trim() || '原分发单核对无误，差异留档案员决定'}`,
+    }
+  })
+  if (settled === 0) return { ok: false, message: '该档案的结算待办已关闭' }
+  saveRows('notice', nextNotices)
+
+  const archives = listRows('archive')
+  saveRows('archive', archives.map((row) => Number(row.id) === archiveId
+    ? { ...row, '差异状态': '已核实待更正' }
+    : row))
+  return {
+    ok: true,
+    message: `分发员 ${editorName} 已完成 ${tag} 的原分发单核实，结算待办关闭；核定份数未改，如需调整请档案员另开更正`,
+    archiveId,
+  }
+}
+
 
 // ====== Flow 13: handover summary（编务交接汇总待处理文稿及发布） ======
 

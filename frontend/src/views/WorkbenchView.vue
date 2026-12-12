@@ -52,6 +52,75 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <!-- 归档管理：先核对本次待更新档案，再决定是否确认同步 -->
+    <section
+      v-if="meta.key === 'archive' && syncPreview"
+      class="sync-panel"
+      data-testid="sync-preview"
+      ref="syncPanel"
+    >
+      <h3 class="sync-title">分发份数同步核对</h3>
+      <p class="sync-hint">
+        待确认档案按已办结分发更新份数；已确认档案沿用核定份数，迟到分发只登记差异、不自动改。
+      </p>
+      <div class="table-scroll"><table class="data-table" data-testid="preview-table">
+        <thead>
+          <tr>
+            <th>档案标识</th>
+            <th>当前状态</th>
+            <th>当前份数</th>
+            <th>已办结分发</th>
+            <th>本次处理</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="item in syncPreview.items"
+            :key="item.archiveId"
+            :data-testid="`preview-row-${item.archiveId}`"
+            :class="{ 'preview-update': item.willUpdate, 'preview-late': item.lateDifference }"
+          >
+            <td>{{ item.archiveTag }}</td>
+            <td>{{ item.status }}</td>
+            <td data-testid="current-copies">{{ item.currentCopies || '—' }}</td>
+            <td data-testid="distribution-copies">{{ item.distributionCopies }}</td>
+            <td data-testid="preview-action-label">
+              <span v-if="item.willUpdate" class="tag tag-update">待更新为 {{ item.distributionCopies }} 份</span>
+              <span v-else-if="item.lateDifference" class="tag tag-late">迟到差异，核定份数保留</span>
+              <span v-else class="tag tag-keep">份数无需变动</span>
+            </td>
+            <td>
+              <button
+                v-if="item.lateDifference"
+                class="link"
+                type="button"
+                :data-testid="`handoff-${item.archiveId}`"
+                @click="openHandoff(item)"
+              >
+                移交迟到差异
+              </button>
+              <span v-else class="muted-text">—</span>
+            </td>
+          </tr>
+        </tbody>
+      </table></div>
+      <footer class="sync-actions">
+        <button class="btn primary" data-testid="confirm-sync" type="button" @click="confirmSync">
+          确认同步（{{ syncPreview.pendingUpdates.length }} 笔待更新）
+        </button>
+        <button class="btn ghost" data-testid="cancel-sync" type="button" @click="cancelSync">
+          暂不更新
+        </button>
+        <span class="sync-count" data-testid="late-count">
+          迟到差异 {{ syncPreview.lateDifferences.length }} 笔 · 已确认冻结 {{ syncPreview.frozenCount }} 笔
+        </span>
+      </footer>
+      <p v-if="syncResult" class="sync-result" data-testid="sync-result">
+        {{ syncResult }}
+      </p>
+    </section>
+
     <div class="table-scroll"><table class="data-table">
       <thead>
         <tr>
@@ -101,6 +170,39 @@
       </form>
     </div>
 
+    <!-- 归档管理：迟到差异移交，核定份数始终不自动改动 -->
+    <div v-if="handoffTarget" class="modal-backdrop" data-testid="handoff-modal">
+      <form class="modal" @submit.prevent="submitHandoff">
+        <h3>移交迟到差异 · {{ handoffTarget.archiveTag }}</h3>
+        <p class="page-desc">
+          核定 {{ handoffTarget.currentCopies }} 份、已办结分发 {{ handoffTarget.distributionCopies }} 份；
+          两条路径都只登记实际接手人，不自动改核定份数。
+        </p>
+        <div class="route-box">
+          <label class="route-line">
+            <input type="radio" value="archive" v-model="handoffRoute" data-testid="route-archive" />
+            <span>交原归档员另开更正（生成待办更正单，份数只能由档案员人工更正）</span>
+          </label>
+          <label class="route-line">
+            <input type="radio" value="distribution" v-model="handoffRoute" data-testid="route-distribution" />
+            <span>当场交分发员从原分发单核对（核实前保留一项结算待办）</span>
+          </label>
+        </div>
+        <label class="create-field">
+          <span>实际接手人</span>
+          <input v-model="handoffEditor" data-testid="handoff-editor" required placeholder="填写实际接手的档案员或分发员" />
+        </label>
+        <label class="create-field">
+          <span>说明（可选）</span>
+          <input v-model="handoffNote" data-testid="handoff-note" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="handoffTarget = null">取消</button>
+          <button class="btn primary" data-testid="submit-handoff" type="submit">确认移交</button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="crossMessage" class="cross-info">{{ crossMessage }}</span>
@@ -110,7 +212,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -119,6 +221,7 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
+import { onStoreExternalChange } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
 import {
   canPublishAfterApproval,
@@ -128,9 +231,13 @@ import {
   updatePublishAfterRetract,
   verifyApprovalChain,
   getCrossModuleDashboard,
+  previewArchiveSync,
   syncArchiveCopiesFromDistribution,
+  handArchiveCorrection,
+  handDistributionCheck,
   monthlyStatistics,
 } from '@/domain/cross-module'
+import type { ArchiveSyncItem, ArchiveSyncPreview } from '@/domain/cross-module'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -143,6 +250,15 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 分发→归档同步：先预览核对，再确认提交；迟到差异走人工移交。
+const syncPreview = ref<ArchiveSyncPreview | null>(null)
+const syncResult = ref('')
+const syncPanel = ref<HTMLElement | null>(null)
+const handoffTarget = ref<ArchiveSyncItem | null>(null)
+const handoffRoute = ref<'archive' | 'distribution'>('archive')
+const handoffEditor = ref('')
+const handoffNote = ref('')
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -222,9 +338,9 @@ const crossState = computed<CrossItem[]>(() => {
       items.push({
         key: `dist-archive-${row.id}`,
         label: `分发→归档`,
-        value: '分发完成后关联归档保存份数',
+        value: '按确认状态同步：待确认档案跟分发份数，已确认档案保留核定份数并登记迟到差异',
         severity: 'info',
-        action: '同步分发份数',
+        action: '核对并同步分发份数',
         actionArgs: { fn: 'syncArchiveCopiesFromDistribution' },
       })
       break
@@ -354,14 +470,64 @@ function runCrossAction(item: CrossItem) {
     if (fn === 'updatePublishAfterRetract') {
       const result = updatePublishAfterRetract(Number(item.actionArgs?.id))
       crossMessage.value = result.message
+      void loadRows({ preserveScroll: true })
     } else if (fn === 'syncArchiveCopiesFromDistribution') {
-      const result = syncArchiveCopiesFromDistribution()
-      crossMessage.value = `同步了${result.updated}条分发份数`
+      openSyncPreview()
     }
-    void reload()
   } catch (error) {
     crossMessage.value = error instanceof Error ? error.message : '跨模块操作失败'
   }
+}
+
+// 窄屏下先把本次待更新/迟到差异列出来，滚动到核对面板，归档员可暂不确认。
+function openSyncPreview() {
+  syncResult.value = ''
+  syncPreview.value = previewArchiveSync()
+  void nextTick(() => {
+    syncPanel.value?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+  })
+}
+
+function cancelSync() {
+  syncPreview.value = null
+  syncResult.value = ''
+}
+
+async function confirmSync() {
+  const result = syncArchiveCopiesFromDistribution()
+  const lateNote = result.lateDifference > 0
+    ? `；${result.lateDifference} 笔已确认档案存在迟到差异，核定份数未改，请在下方移交处理`
+    : ''
+  syncResult.value = `同步完成：更新 ${result.updated} 笔待确认档案，保留 ${result.skippedConfirmed} 笔已确认档案的核定份数${lateNote}`
+  // 重新核对一遍，刷新面板中的迟到差异与可继续办理状态。
+  syncPreview.value = previewArchiveSync()
+  await loadRows({ preserveScroll: true })
+  await nextTick(() => syncPanel.value?.scrollIntoView({ block: 'nearest', behavior: 'auto' }))
+}
+
+function openHandoff(item: ArchiveSyncItem) {
+  handoffTarget.value = item
+  handoffRoute.value = 'archive'
+  handoffEditor.value = item.editor && !item.editor.includes('样例') ? item.editor : ''
+  handoffNote.value = ''
+}
+
+async function submitHandoff() {
+  if (!handoffTarget.value) return
+  const target = handoffTarget.value
+  const result = handoffRoute.value === 'archive'
+    ? handArchiveCorrection(target.archiveId, handoffEditor.value, handoffNote.value)
+    : handDistributionCheck(target.archiveId, handoffEditor.value, handoffNote.value)
+  if (!result.ok) {
+    errorMessage.value = result.message
+    return
+  }
+  crossMessage.value = result.message
+  errorMessage.value = ''
+  handoffTarget.value = null
+  syncPreview.value = previewArchiveSync()
+  await loadRows({ preserveScroll: true })
+  await nextTick(() => syncPanel.value?.scrollIntoView({ block: 'nearest', behavior: 'auto' }))
 }
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
@@ -417,18 +583,39 @@ async function runAction(action: string, row: EntryRow) {
 }
 
 let requestNumber = 0
-async function reload() {
+async function loadRows(options: { preserveScroll?: boolean } = {}) {
   const current = ++requestNumber
+  // 窄屏重新拉取列表前后保持同一视口：正在核对的档案行与「继续办理」按钮不跳动、不丢失。
+  const scrollY = window.scrollY
   errorMessage.value = ''
   try {
     const payload = await listEntries(meta.key, filters.value)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    if (options.preserveScroll) {
+      await nextTick()
+      window.scrollTo({ top: scrollY })
+    }
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+async function reload() {
+  await loadRows()
+}
+
+let unsubscribeStore: (() => void) | null = null
+onMounted(() => {
+  void reload()
+  // 另一窗口登记分发/归档后，本页缓存自动失效并重载，原页无需重开即可看到变化。
+  unsubscribeStore = onStoreExternalChange(() => {
+    void loadRows({ preserveScroll: true })
+  })
+})
+
+onUnmounted(() => {
+  unsubscribeStore?.()
+})
 </script>

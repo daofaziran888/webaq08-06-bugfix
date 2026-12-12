@@ -29,6 +29,51 @@ function readStorage(): Record<string, EntryRow[]> {
 
 let cache: Record<string, EntryRow[]> | null = null
 
+// 其他标签页/窗口写入 localStorage 后，本页的内存缓存即过期。
+// storage 事件只在「别的窗口」写入时触发，本窗口自己的写入走 saveRows，缓存自行更新。
+type StoreListener = () => void
+const externalListeners = new Set<StoreListener>()
+let storageBound = false
+
+function bindStorageEvents(): void {
+  if (storageBound || typeof window === 'undefined') return
+  storageBound = true
+  const invalidate = (): void => {
+    cache = null
+    externalListeners.forEach((listener) => listener())
+  }
+  window.addEventListener('storage', (event: StorageEvent) => {
+    if (!event.key || event.key === STORAGE_KEY) invalidate()
+  })
+  // 从 bfcache 恢复或页面重新展示时，主动丢弃缓存，避免带着旧数据继续办理。
+  window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+    if (event.persisted) invalidate()
+  })
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') invalidate()
+    })
+  }
+}
+
+/** 订阅其他窗口对本地数据的写入；返回取消订阅函数。 */
+export function onStoreExternalChange(listener: StoreListener): () => void {
+  bindStorageEvents()
+  externalListeners.add(listener)
+  return () => {
+    externalListeners.delete(listener)
+  }
+}
+
+/** 丢弃内存缓存并重新读取存储，供跨窗口同步前调用。 */
+export function refreshStore(): Record<string, EntryRow[]> {
+  // 没有持久化后端（如 node 测试环境）时，内存缓存本身就是唯一数据源，不能丢弃。
+  if (typeof window !== 'undefined' && window.localStorage) {
+    cache = null
+  }
+  return allRows()
+}
+
 export function allRows(): Record<string, EntryRow[]> {
   if (cache === null) {
     cache = readStorage()
